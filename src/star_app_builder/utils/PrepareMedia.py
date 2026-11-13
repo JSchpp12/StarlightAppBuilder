@@ -17,13 +17,15 @@ from .MediaSidecar import (
     PREP_COPY,
     Download_Media_File,
     Get_Download_Failure_Count,
+    Get_Legacy_Sidecar_Path,
     Get_Media_Name_From_Sidecar,
     Get_Sidecar_Path,
     Is_Hidden_File,
-    Is_Json_Data_File,
+    Is_Legacy_Sidecar_File,
     Is_Sidecar_File,
     Is_URL_Source,
     Load_Sidecar,
+    Migrate_Legacy_Sidecar,
     Register_Media,
     Reset_Registry,
     Validate_Sidecar,
@@ -110,32 +112,124 @@ def BuildDirectoryIndex(root: str):
     return immediate, all_files
 
 
-def Resolve_Sidecars(in_immediate: dict) -> None:
-    """Load, validate, download, and generate sidecars before the media walk.
+def _Resolve_Sidecar_Data(
+    sidecar, data, abs_dir, in_immediate: dict, claimed: set
+) -> None:
+    """Apply one validated sidecar: download, check against disk, register."""
+    # The sidecar's own filename names the media it describes (and, for a URL
+    # source, the file to download into). Works for ``.media`` and legacy
+    # ``.star.json`` names alike.
+    target = os.path.abspath(
+        os.path.join(abs_dir, Get_Media_Name_From_Sidecar(sidecar))
+    )
 
-    Pass 1 honours explicit ``<media filename>.star.json`` sidecars, downloading
-    URL sources that are not cached yet. Pass 2 writes a default sidecar next to
-    every media file that has none, expressing the legacy behaviour (compress
-    images, copy everything else) as data. Ordinary ``.json`` files are media
-    and are never treated as sidecars; they also get no generated sidecar, so
-    data files stay plain copy candidates.
+    if target in claimed:
+        print(
+            f"Warning: multiple sidecars claim "
+            f"'{os.path.basename(target)}'; ignoring "
+            f"{os.path.basename(sidecar)}."
+        )
+        return
+
+    source = data["source"]
+    if Is_URL_Source(source):
+        if not os.path.isfile(target):
+            print(f"Downloading {os.path.basename(target)} ...")
+            if not Download_Media_File(source, target):
+                # Leave the sidecar in place so the next run retries.
+                return
+        # Downloaded files participate in stale-output cleanup from this run
+        # onward.
+        in_immediate[abs_dir].add(target)
+
+    if not os.path.isfile(target):
+        print(
+            f"Warning: sidecar {os.path.basename(sidecar)} describes "
+            f"missing media: {target}"
+        )
+        return
+
+    media_type = data["type"]
+    actual_type = os.path.splitext(target)[1].lstrip(".").lower()
+    if actual_type and actual_type != media_type:
+        print(
+            f"Warning: sidecar {os.path.basename(sidecar)} declares type "
+            f"'{media_type}' but '{os.path.basename(target)}' is "
+            f"'{actual_type}'; using the actual extension."
+        )
+        media_type = actual_type
+
+    prep = data["prep"]
+    if prep == PREP_COMPRESS and not Is_File_A_Image(target):
+        print(
+            f"Warning: sidecar {os.path.basename(sidecar)} says compress "
+            f"for non-image '{media_type}'; treating as copy."
+        )
+        prep = PREP_COPY
+
+    Register_Media(
+        target,
+        {"type": media_type, "source": source, "prep": prep},
+    )
+    claimed.add(target)
+
+
+def Resolve_Sidecars(in_immediate: dict) -> None:
+    """Load, validate, migrate, download, and generate sidecars before the walk.
+
+    Canonical ``<media filename>.media`` sidecars are authoritative. Legacy
+    ``<media filename>.star.json`` sidecars are migrated: the equivalent
+    ``.media`` file is written and the legacy file is removed once that write
+    succeeds. If both exist, ``.media`` wins and the legacy file is left
+    untouched. Defaults are then generated next to every media file that has
+    none, expressing the legacy behaviour (compress images, copy everything
+    else) as data. Ordinary ``.json`` files are media and get a sidecar like
+    any other file.
 
     Both passes populate the MediaSidecar registry, which is what
     ``TextureCompressor.should_compress`` consults during the walk.
     """
     for abs_dir in sorted(in_immediate):
         files = in_immediate[abs_dir]
-        sidecars = sorted(
-            f for f in files if Is_Sidecar_File(f) and not Is_Hidden_File(f)
+        canonical = sorted(
+            f
+            for f in files
+            if Is_Sidecar_File(f)
+            and not Is_Legacy_Sidecar_File(f)
+            and not Is_Hidden_File(f)
         )
-        media = sorted(
-            f for f in files if not Is_Sidecar_File(f) and not Is_Hidden_File(f)
+        legacy = sorted(
+            f for f in files if Is_Legacy_Sidecar_File(f) and not Is_Hidden_File(f)
         )
 
         claimed = set()
 
-        # Pass 1: explicit sidecars.
-        for sidecar in sidecars:
+        # Pass 1a: canonical sidecars are authoritative.
+        for sidecar in canonical:
+            parsed = Load_Sidecar(sidecar)
+            if parsed is None:
+                continue
+            data = Validate_Sidecar(parsed, sidecar)
+            if data is None:
+                continue
+            _Resolve_Sidecar_Data(sidecar, data, abs_dir, in_immediate, claimed)
+
+        # Pass 1b: migrate legacy .star.json sidecars, then honour their data
+        # this run even if the write failed (migration retries next run).
+        for sidecar in legacy:
+            canonical_path = Get_Sidecar_Path(
+                os.path.abspath(
+                    os.path.join(abs_dir, Get_Media_Name_From_Sidecar(sidecar))
+                )
+            )
+            if os.path.exists(canonical_path):
+                print(
+                    f"Note: {os.path.basename(sidecar)} is superseded by "
+                    f"{os.path.basename(canonical_path)}; leaving the legacy "
+                    f"file unchanged."
+                )
+                continue
+
             parsed = Load_Sidecar(sidecar)
             if parsed is None:
                 continue
@@ -143,63 +237,17 @@ def Resolve_Sidecars(in_immediate: dict) -> None:
             if data is None:
                 continue
 
-            # The sidecar's own filename names the media it describes (and,
-            # for a URL source, the file to download into).
-            target = os.path.abspath(
-                os.path.join(abs_dir, Get_Media_Name_From_Sidecar(sidecar))
-            )
+            new_path = Migrate_Legacy_Sidecar(sidecar, data["source"], data["prep"])
+            if new_path is not None:
+                files.discard(sidecar)
+                files.add(new_path)
 
-            if target in claimed:
-                print(
-                    f"Warning: multiple sidecars claim "
-                    f"'{os.path.basename(target)}'; ignoring "
-                    f"{os.path.basename(sidecar)}."
-                )
-                continue
-
-            source = data["source"]
-            if Is_URL_Source(source):
-                if not os.path.isfile(target):
-                    print(f"Downloading {os.path.basename(target)} ...")
-                    if not Download_Media_File(source, target):
-                        # Leave the sidecar in place so the next run retries.
-                        continue
-                # Downloaded files participate in stale-output cleanup from
-                # this run onward.
-                in_immediate[abs_dir].add(target)
-
-            if not os.path.isfile(target):
-                print(
-                    f"Warning: sidecar {os.path.basename(sidecar)} describes "
-                    f"missing media: {target}"
-                )
-                continue
-
-            media_type = data["type"]
-            actual_type = os.path.splitext(target)[1].lstrip(".").lower()
-            if actual_type and actual_type != media_type:
-                print(
-                    f"Warning: sidecar {os.path.basename(sidecar)} declares type "
-                    f"'{media_type}' but '{os.path.basename(target)}' is "
-                    f"'{actual_type}'; using the actual extension."
-                )
-                media_type = actual_type
-
-            prep = data["prep"]
-            if prep == PREP_COMPRESS and not Is_File_A_Image(target):
-                print(
-                    f"Warning: sidecar {os.path.basename(sidecar)} says compress "
-                    f"for non-image '{media_type}'; treating as copy."
-                )
-                prep = PREP_COPY
-
-            Register_Media(
-                target,
-                {"type": media_type, "source": source, "prep": prep},
-            )
-            claimed.add(target)
+            _Resolve_Sidecar_Data(sidecar, data, abs_dir, in_immediate, claimed)
 
         # Pass 2: auto-generate defaults for unclaimed media files.
+        media = sorted(
+            f for f in files if not Is_Sidecar_File(f) and not Is_Hidden_File(f)
+        )
         for media_file in media:
             if media_file in claimed:
                 continue
@@ -207,29 +255,17 @@ def Resolve_Sidecars(in_immediate: dict) -> None:
             ext = os.path.splitext(media_file)[1].lstrip(".").lower()
             prep = PREP_COMPRESS if Is_File_A_Image(media_file) else PREP_COPY
 
-            if Is_Json_Data_File(media_file):
-                # JSON data files are copy candidates, not prep targets: a
-                # generated "<name>.json.star.json" would clutter the tree and
-                # suggest they are compressible media.
-                Register_Media(
-                    media_file,
-                    {
-                        "type": ext,
-                        "source": os.path.basename(media_file),
-                        "prep": PREP_COPY,
-                    },
-                )
-                continue
-
             # The sidecar name includes the media extension, so two files that
             # share a stem (skybox.png + skybox.mp4) get distinct sidecars and
             # never collide.
             own_sidecar = Get_Sidecar_Path(media_file)
 
-            if not os.path.isfile(own_sidecar):
-                Write_Default_Sidecar(
-                    own_sidecar, ext, os.path.basename(media_file), prep
-                )
+            # Never shadow an unmigratable legacy sidecar (malformed, or left
+            # behind by a failed write/delete) with a generated default.
+            if not os.path.isfile(own_sidecar) and not os.path.isfile(
+                Get_Legacy_Sidecar_Path(media_file)
+            ):
+                Write_Default_Sidecar(own_sidecar, os.path.basename(media_file), prep)
 
             Register_Media(
                 media_file,
@@ -495,8 +531,9 @@ def main(
     in_immediate, _ = BuildDirectoryIndex(inDir)
     out_immediate, _ = BuildDirectoryIndex(outDir)
 
-    # Resolve sidecars (load/download/generate) before the walk so the routing
-    # registry is complete and freshly-written sidecars exist on disk.
+    # Resolve sidecars (load, migrate legacy .star.json, download, generate)
+    # before the walk so the routing registry is complete and the new sidecar
+    # files exist on disk.
     Reset_Registry()
     Resolve_Sidecars(in_immediate)
 

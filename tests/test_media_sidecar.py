@@ -15,7 +15,7 @@ def _clean_registry():
     ms.Reset_Registry()
 
 
-def _validate(tmp_path, payload, name="skybox.png.star.json"):
+def _validate(tmp_path, payload, name="skybox.png.media"):
     sidecar = tmp_path / name
     sidecar.write_text(json.dumps(payload), encoding="utf-8")
     return ms.Validate_Sidecar(ms.Load_Sidecar(str(sidecar)), str(sidecar))
@@ -25,31 +25,46 @@ def _validate(tmp_path, payload, name="skybox.png.star.json"):
 
 
 def test_is_sidecar_file():
+    assert ms.Is_Sidecar_File("skybox.png.media")
+    assert ms.Is_Sidecar_File("SKYBOX.PNG.MEDIA")
+    assert ms.Is_Sidecar_File("sub/dir/skybox.png.media")
+    # Legacy sidecars are still recognized (and migrated by the pipeline).
     assert ms.Is_Sidecar_File("skybox.png.star.json")
     assert ms.Is_Sidecar_File("SKYBOX.PNG.STAR.JSON")
-    assert ms.Is_Sidecar_File("sub/dir/skybox.png.star.json")
     assert not ms.Is_Sidecar_File("skybox.json")
     assert not ms.Is_Sidecar_File("settings.json")
+    assert not ms.Is_Sidecar_File(".media")
     assert not ms.Is_Sidecar_File(".star.json")
     assert not ms.Is_Sidecar_File("skybox.png")
 
 
-def test_is_json_data_file():
-    assert ms.Is_Json_Data_File("settings.json")
-    assert ms.Is_Json_Data_File("SETTINGS.JSON")
-    assert ms.Is_Json_Data_File("sub/dir/data.json")
-    # Sidecars are metadata, not data files.
-    assert not ms.Is_Json_Data_File("skybox.png.star.json")
-    assert not ms.Is_Json_Data_File("settings.json.star.json")
-    assert not ms.Is_Json_Data_File("skybox.png")
-    assert not ms.Is_Json_Data_File("json")
+def test_is_legacy_sidecar_file():
+    assert ms.Is_Legacy_Sidecar_File("skybox.png.star.json")
+    assert ms.Is_Legacy_Sidecar_File("SKYBOX.PNG.STAR.JSON")
+    assert not ms.Is_Legacy_Sidecar_File("skybox.png.media")
+    assert not ms.Is_Legacy_Sidecar_File("skybox.json")
+    assert not ms.Is_Legacy_Sidecar_File(".star.json")
+    assert not ms.Is_Legacy_Sidecar_File("skybox.png")
 
 
 def test_media_name_and_sidecar_path_round_trip():
-    sidecar = os.path.join("media", "skybox.png.star.json")
-    assert ms.Get_Media_Name_From_Sidecar(sidecar) == "skybox.png"
     media = os.path.join("media", "skybox.png")
+    assert ms.Get_Sidecar_Path(media) == os.path.join("media", "skybox.png.media")
+    assert (
+        ms.Get_Media_Name_From_Sidecar(os.path.join("media", "skybox.png.media"))
+        == "skybox.png"
+    )
+
+    legacy = os.path.join("media", "skybox.png.star.json")
+    assert ms.Get_Legacy_Sidecar_Path(media) == legacy
+    assert ms.Get_Media_Name_From_Sidecar(legacy) == "skybox.png"
+
+
+def test_json_media_name_sidecar_round_trip():
+    media = os.path.join("media", "settings.json")
+    sidecar = os.path.join("media", "settings.json.media")
     assert ms.Get_Sidecar_Path(media) == sidecar
+    assert ms.Get_Media_Name_From_Sidecar(sidecar) == "settings.json"
 
 
 def test_is_hidden_file():
@@ -84,7 +99,7 @@ def test_explicit_type_is_lowercased_and_dot_stripped(tmp_path):
 
 
 def test_extensionless_media_name_is_allowed(tmp_path):
-    data = _validate(tmp_path, {"prep": "copy"}, name="README.star.json")
+    data = _validate(tmp_path, {"prep": "copy"}, name="README.media")
     assert data == {"type": "", "source": "README", "prep": "copy"}
 
 
@@ -95,7 +110,7 @@ def test_non_string_type_falls_back_to_media_extension(tmp_path, capsys):
 
 
 def test_malformed_json_returns_none_without_raising(tmp_path, capsys):
-    sidecar = tmp_path / "broken.png.star.json"
+    sidecar = tmp_path / "broken.png.media"
     sidecar.write_text("{", encoding="utf-8")
 
     assert ms.Load_Sidecar(str(sidecar)) is None
@@ -106,7 +121,7 @@ def test_malformed_json_returns_none_without_raising(tmp_path, capsys):
 def test_bom_encoded_sidecar_is_read(tmp_path, encoding):
     # Windows editors/PowerShell commonly write a BOM; it must not make the
     # sidecar look malformed.
-    sidecar = tmp_path / "skybox.png.star.json"
+    sidecar = tmp_path / "skybox.png.media"
     payload = {
         "type": "exr",
         "source": "https://example.com/sky.exr",
@@ -194,13 +209,82 @@ def test_reset_registry_clears_entries_and_failure_count(tmp_path):
 
 
 def test_write_default_sidecar_round_trips(tmp_path):
-    path = tmp_path / "skybox.png.star.json"
-    assert ms.Write_Default_Sidecar(str(path), "png", "skybox.png", ms.PREP_COMPRESS)
+    path = tmp_path / "skybox.png.media"
+    assert ms.Write_Default_Sidecar(str(path), "skybox.png", ms.PREP_COMPRESS)
     assert json.loads(path.read_text(encoding="utf-8")) == {
-        "type": "png",
         "source": "skybox.png",
         "prep": "compress",
     }
+
+
+def test_write_default_sidecar_for_json_media(tmp_path):
+    path = tmp_path / "settings.json.media"
+    assert ms.Write_Default_Sidecar(str(path), "settings.json", ms.PREP_COPY)
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "source": "settings.json",
+        "prep": "copy",
+    }
+
+
+# --- legacy migration -------------------------------------------------------
+
+
+def _legacy(tmp_path, media_name, payload):
+    path = tmp_path / (media_name + ms.LEGACY_SIDECAR_SUFFIX)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def test_migrate_legacy_writes_media_and_deletes_legacy(tmp_path):
+    legacy = _legacy(tmp_path, "skybox.png", {"type": "png", "prep": "copy"})
+
+    new_path = ms.Migrate_Legacy_Sidecar(str(legacy), "skybox.png", ms.PREP_COPY)
+
+    assert new_path == str(tmp_path / "skybox.png.media")
+    assert not legacy.exists()
+    assert json.loads((tmp_path / "skybox.png.media").read_text("utf-8")) == {
+        "source": "skybox.png",
+        "prep": "copy",
+    }
+
+
+def test_migrate_legacy_refuses_to_overwrite_existing_media_sidecar(tmp_path):
+    legacy = _legacy(tmp_path, "skybox.png", {"prep": "copy"})
+    canonical = tmp_path / "skybox.png.media"
+    canonical.write_text('{"source": "skybox.png", "prep": "compress"}', "utf-8")
+
+    assert ms.Migrate_Legacy_Sidecar(str(legacy), "skybox.png", ms.PREP_COPY) is None
+    assert legacy.exists()
+    assert json.loads(canonical.read_text("utf-8"))["prep"] == "compress"
+
+
+def test_migrate_legacy_write_failure_preserves_legacy(tmp_path, monkeypatch):
+    legacy = _legacy(tmp_path, "skybox.png", {"prep": "copy"})
+    monkeypatch.setattr(ms, "_Write_Sidecar_Json", lambda *args, **kwargs: False)
+
+    assert ms.Migrate_Legacy_Sidecar(str(legacy), "skybox.png", ms.PREP_COPY) is None
+    assert legacy.exists()
+    assert not (tmp_path / "skybox.png.media").exists()
+
+
+def test_migrate_legacy_delete_failure_keeps_both(tmp_path, monkeypatch):
+    legacy = _legacy(tmp_path, "skybox.png", {"prep": "copy"})
+
+    def _fail_remove(path):
+        raise OSError("locked")
+
+    monkeypatch.setattr(ms.os, "remove", _fail_remove)
+
+    new_path = ms.Migrate_Legacy_Sidecar(str(legacy), "skybox.png", ms.PREP_COPY)
+    assert new_path == str(tmp_path / "skybox.png.media")
+    assert (tmp_path / "skybox.png.media").is_file()
+    assert legacy.exists()
+
+
+def test_type_is_accepted_without_unknown_key_warning(tmp_path, capsys):
+    data = _validate(tmp_path, {"type": "png", "source": "skybox.png"})
+    assert data["type"] == "png"
+    assert "unknown key" not in capsys.readouterr().out
 
 
 def test_unsupported_scheme_download_fails_without_network(tmp_path):

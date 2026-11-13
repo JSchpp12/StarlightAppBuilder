@@ -1,18 +1,17 @@
-"""Sidecar JSON metadata for media files processed by prep-media.
+"""Sidecar metadata for media files processed by prep-media.
 
-A sidecar sits next to the media file it describes and adds an explicit
-``.star.json`` suffix, so it cannot be confused with real ``.json`` data files
-in the media tree::
+A sidecar sits next to the media file it describes and appends a reserved
+``.media`` suffix to the full media filename, so the name always says which
+file it belongs to::
 
     media/logo.png
-    media/logo.png.star.json
+    media/logo.png.media
     media/settings.json          <- ordinary JSON data, copied as media
-                                      (no ``settings.json.star.json`` is generated)
+    media/settings.json.media    <- its sidecar (generated like any other file)
 
 A sidecar looks like::
 
     {
-      "type": "png",
       "source": "logo.png",
       "prep": "compress"
     }
@@ -22,6 +21,16 @@ from (normally the same as the sidecar's media filename) or an ``http``/
 ``https`` URL, in which case the file is downloaded to the sidecar's media
 filename (once; later runs reuse the cached file). ``prep`` replaces the old
 ``.star_ignore_<stem>`` marker mechanism.
+
+The legacy ``<media filename>.star.json`` suffix is still read and migrated:
+``PrepareMedia.Resolve_Sidecars`` writes the equivalent ``.media`` sidecar and
+removes the legacy file once that write succeeds. Both suffixes are reserved:
+a real media file whose name happens to end in ``.media`` or ``.star.json`` is
+treated as sidecar metadata, not media.
+
+Older sidecars may carry a ``"type"`` field. It is accepted (and still drives
+the extension-mismatch warning) but never written: the media filename is the
+source of truth.
 
 This module deliberately has no dependency on ``TextureEncoder`` or
 ``PrepareMedia``: the image-dependent defaulting (compress for images, copy
@@ -40,10 +49,13 @@ import urllib.request
 PREP_COMPRESS = "compress"
 PREP_COPY = "copy"
 
-# Reserved suffix that distinguishes a sidecar from an ordinary .json file.
-# The sidecar's media filename is its basename with this suffix removed:
-# "logo.png.star.json" describes "logo.png".
-SIDECAR_SUFFIX = ".star.json"
+# Reserved suffixes that distinguish a sidecar from ordinary media. The
+# canonical suffix is written by this code; the legacy suffix is read and
+# migrated to the canonical form. A sidecar's media filename is its basename
+# with the matching suffix removed: "logo.png.media" and "logo.png.star.json"
+# both describe "logo.png".
+SIDECAR_SUFFIX = ".media"
+LEGACY_SIDECAR_SUFFIX = ".star.json"
 
 _KNOWN_KEYS = {"type", "source", "prep"}
 
@@ -84,40 +96,48 @@ def Get_Prep(abs_media_path: str) -> str:
     return info.get("prep", PREP_COMPRESS)
 
 
-def Is_Sidecar_File(path: str) -> bool:
-    """True for sidecars: ``<media filename>.star.json`` (case-insensitive).
+def _Has_Sidecar_Suffix(base: str, suffix: str) -> bool:
+    return base.lower().endswith(suffix) and len(base) > len(suffix)
 
-    Other ``.json`` files are ordinary media and are copied as-is.
+
+def Is_Sidecar_File(path: str) -> bool:
+    """True for sidecar metadata: canonical ``.media`` or legacy ``.star.json``.
+
+    Case-insensitive. Output filters use this predicate, so neither suffix can
+    leak into the build tree.
     """
     base = os.path.basename(path)
-    return base.lower().endswith(SIDECAR_SUFFIX) and len(base) > len(SIDECAR_SUFFIX)
+    return _Has_Sidecar_Suffix(base, SIDECAR_SUFFIX) or _Has_Sidecar_Suffix(
+        base, LEGACY_SIDECAR_SUFFIX
+    )
 
 
-def Is_Json_Data_File(path: str) -> bool:
-    """True for an ordinary ``.json`` data file (not a ``.star.json`` sidecar).
-
-    JSON files in the media tree are application data, not media assets: they
-    are copied verbatim and never get an auto-generated sidecar, which would
-    otherwise clutter every directory with ``<name>.json.star.json`` files.
-    """
-    if Is_Sidecar_File(path):
-        return False
-    return os.path.splitext(path)[1].lower() == ".json"
+def Is_Legacy_Sidecar_File(path: str) -> bool:
+    """True only for legacy ``<media filename>.star.json`` sidecars."""
+    return _Has_Sidecar_Suffix(os.path.basename(path), LEGACY_SIDECAR_SUFFIX)
 
 
 def Get_Media_Name_From_Sidecar(sidecar_path: str) -> str:
-    """The media filename a sidecar describes (basename minus the suffix)."""
+    """The media filename a sidecar describes (basename minus either suffix)."""
     base = os.path.basename(sidecar_path)
-    return base[: -len(SIDECAR_SUFFIX)]
+    for suffix in (SIDECAR_SUFFIX, LEGACY_SIDECAR_SUFFIX):
+        if _Has_Sidecar_Suffix(base, suffix):
+            return base[: -len(suffix)]
+    return base
 
 
 def Get_Sidecar_Path(media_path: str) -> str:
-    """The sidecar path for a media file (adds ``.star.json``)."""
+    """The canonical sidecar path for a media file (adds ``.media``)."""
     return media_path + SIDECAR_SUFFIX
 
 
+def Get_Legacy_Sidecar_Path(media_path: str) -> str:
+    """The legacy sidecar path for a media file (adds ``.star.json``)."""
+    return media_path + LEGACY_SIDECAR_SUFFIX
+
+
 def Is_Hidden_File(path: str) -> bool:
-    """True for dot-prefixed files (e.g. ``.star_ignore_*``, download temps)."""
+    """True for dot-prefixed files (e.g. download/sidecar temp files)."""
     return os.path.basename(path).startswith(".")
 
 
@@ -178,10 +198,11 @@ def Validate_Sidecar(data, sidecar_path: str):
     """Normalize a parsed sidecar dict, or return None if unusable.
 
     The media filename is taken from the sidecar's own name (the basename minus
-    ``.star.json``). Applies the documented defaults (``source`` -> the media
-    filename, ``prep`` -> compress), warns on unknown keys for forward
-    compatibility, and rejects sidecars that could escape their directory or
-    use a non-http(s) scheme.
+    ``.media``, or minus legacy ``.star.json``). Applies the documented defaults
+    (``source`` -> the media filename, ``prep`` -> compress), warns on unknown
+    keys for forward compatibility, and rejects sidecars that could escape their
+    directory or use a non-http(s) scheme. The returned dict still carries
+    ``type`` for in-memory routing, but it is never persisted by the writers.
     """
     name = os.path.basename(sidecar_path)
     media_name = Get_Media_Name_From_Sidecar(sidecar_path)
@@ -261,19 +282,99 @@ def Validate_Sidecar(data, sidecar_path: str):
     return {"type": media_type, "source": source, "prep": prep}
 
 
-def Write_Default_Sidecar(path: str, type: str, source: str, prep: str) -> bool:
-    """Write a default sidecar next to a media file. Returns success."""
-    payload = {"type": type, "source": source, "prep": prep}
+def _Write_Sidecar_Json(path: str, payload: dict) -> bool:
+    """Atomically write a sidecar payload. Returns success.
+
+    The payload is streamed into a dot-prefixed temp file in the target
+    directory and renamed into place, so an interrupted write can never leave a
+    partial sidecar that shadows a still-valid legacy file.
+    """
+    target_dir = os.path.dirname(os.path.abspath(path)) or "."
+    tmp_fd = None
+    tmp_path = None
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
-            f.write("\n")
+        tmp_fd, tmp_path = tempfile.mkstemp(prefix=".sidecar_", dir=target_dir)
+        try:
+            out = os.fdopen(tmp_fd, "w", encoding="utf-8")
+        except Exception:
+            os.close(tmp_fd)
+            tmp_fd = None
+            raise
+        tmp_fd = None
+        with out:
+            json.dump(payload, out, indent=2)
+            out.write("\n")
+        os.replace(tmp_path, path)
+        tmp_path = None
+        return True
     except OSError as e:
+        if tmp_fd is not None:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
         print(f"Warning: could not write sidecar {os.path.basename(path)}:")
         print(e)
         return False
+
+
+def Write_Default_Sidecar(path: str, source: str, prep: str) -> bool:
+    """Write a generated sidecar next to a media file. Returns success."""
+    if not _Write_Sidecar_Json(path, {"source": source, "prep": prep}):
+        return False
     print(f"Generated sidecar: {os.path.basename(path)}")
     return True
+
+
+def Migrate_Legacy_Sidecar(legacy_path: str, source: str, prep: str):
+    """Rewrite a legacy ``.star.json`` sidecar as canonical ``.media``.
+
+    ``source`` and ``prep`` must come from ``Validate_Sidecar``. The legacy file
+    is removed only after the canonical sidecar is written atomically. Returns
+    the new path on success, or ``None`` when the legacy file was deliberately
+    left in place (canonical already exists, or the write failed).
+    """
+    if not Is_Legacy_Sidecar_File(legacy_path):
+        return None
+
+    media_path = os.path.abspath(
+        os.path.join(
+            os.path.dirname(legacy_path), Get_Media_Name_From_Sidecar(legacy_path)
+        )
+    )
+    new_path = Get_Sidecar_Path(media_path)
+    if os.path.exists(new_path):
+        print(
+            f"Warning: {os.path.basename(legacy_path)} and "
+            f"{os.path.basename(new_path)} both exist; using .media and leaving "
+            f"the legacy file unchanged."
+        )
+        return None
+
+    if not _Write_Sidecar_Json(new_path, {"source": source, "prep": prep}):
+        return None
+
+    try:
+        os.remove(legacy_path)
+    except OSError as e:
+        # Both now exist; .media wins on the next run. The migration itself
+        # succeeded, so report the new path.
+        print(
+            f"Warning: migrated {os.path.basename(legacy_path)} to "
+            f"{os.path.basename(new_path)} but could not remove the legacy file."
+        )
+        print(e)
+
+    print(
+        f"Migrated sidecar: {os.path.basename(legacy_path)} -> "
+        f"{os.path.basename(new_path)}"
+    )
+    return new_path
 
 
 def Get_Download_Failure_Count() -> int:
